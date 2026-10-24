@@ -1,0 +1,965 @@
+===============================================================================
+ CHECKOUT SERVICE OBSERVABILITY STACK - WORKFLOW GUIDE
+===============================================================================
+
+ What this file covers:
+
+   1. The big picture (how data flows)
+   2. The three libraries: OpenTelemetry SDK, pino, prom-client
+   3. What each component does
+   4. The life of one request
+   5. Timing: when data shows up where
+   6. Reading the Grafana dashboard, panel by panel
+   7. Experiments: make the dashboard change on purpose
+   8. Investigating a problem: dashboard -> alert -> trace -> log
+   9. Alerts
+  10. Troubleshooting
+  11. Glossary
+
+
+===============================================================================
+ 1. THE BIG PICTURE
+===============================================================================
+
+ The app produces three kinds of data (signals). Each goes to its own
+ backend, and Grafana shows them in one place.
+
+     +---------------------+
+     |  load-test.sh       |   sends HTTP requests to /checkout
+     +----------+----------+
+                |
+                v
+     +-------------------------------------------------------+
+     |  checkout-service  (Node.js app, port 8000)           |
+     |                                                       |
+     |   tracing.js  -> TRACES  --(push, OTLP gRPC 4317)--+  |
+     |   metrics.js  -> METRICS --(exposed at /metrics)-+ |  |
+     |   logger.js   -> LOGS    --(JSON to stdout)----+ | |  |
+     +------------------------------------------------|-|-|--+
+                                                      | | |
+              docker compose logs app  <--------------+ | |
+                                                        | |
+     +------------------------+   pull every 15s        | |
+     |  Prometheus (9090)     | <-----------------------+ |
+     |  stores metrics,       |                           |
+     |  evaluates alerts      |                           |
+     +-----------+------------+                           |
+                 |                                        |
+                 |        +------------------------+      |
+                 |        |  Jaeger (16686)        | <----+
+                 |        |  stores traces         |
+                 |        +-----------+------------+
+                 |                    |
+                 v                    v
+     +-------------------------------------------------------+
+     |  Grafana (3000)                                        |
+     |  dashboard reads Prometheus; Explore reads Jaeger      |
+     +-------------------------------------------------------+
+
+ Key idea: the same trace_id is in every log line and in the trace.
+ That is how you jump from "this log line says it failed" to "this is
+ exactly where the time went".
+
+ Push vs pull:
+   - Traces are PUSHED by the app to Jaeger.
+   - Metrics are PULLED (scraped) by Prometheus from the app's /metrics.
+   - Logs are just WRITTEN to stdout; Docker keeps them.
+
+
+===============================================================================
+ 2. THE THREE LIBRARIES: OPENTELEMETRY SDK, PINO, PROM-CLIENT
+===============================================================================
+
+ The app uses one library per signal. None of them displays anything.
+ Their only job is to PRODUCE data inside the Node.js process. Jaeger,
+ Prometheus and Grafana store and show it.
+
+   Library            Signal    Job inside the app        Where data goes
+   -----------------  --------  ------------------------  ------------------
+   OpenTelemetry SDK  Traces    Times each step of a      Pushed to Jaeger
+                                request, links the steps  (OTLP, port 4317)
+   pino               Logs      Writes events as JSON     stdout -> Docker
+                                lines                     logs
+   prom-client        Metrics   Keeps counters and        Pulled by
+                                histograms in memory      Prometheus from
+                                                          /metrics
+
+ Analogy for a shop:
+   - prom-client       = the till counter: "412 sales today, 38 refunds".
+   - pino              = the diary: "10:42 - refund for order 77, reason:
+                         damaged".
+   - OpenTelemetry     = a stopwatch that follows ONE customer: "entered
+                         10:41:00, queued 2 min, paid 30 s".
+
+
+ ---------------------------------------------------------------------------
+ 2.1  OPENTELEMETRY SDK  (traces)
+ ---------------------------------------------------------------------------
+
+ WHAT IT IS
+   OpenTelemetry ("OTel") is an open, vendor-neutral STANDARD for
+   producing telemetry, run by the CNCF (the foundation behind
+   Kubernetes). It defines:
+     - an API (the functions your code calls),
+     - an SDK (the engine that implements the API),
+     - instrumentation libraries (plugins for popular frameworks),
+     - OTLP (the wire protocol used to send the data),
+     - the Collector (an optional relay service; not used in this repo).
+
+   Because it is a standard, any backend that understands OTLP can
+   receive the data: Jaeger, Grafana Tempo, Datadog, Honeycomb, New
+   Relic, and others. Switching backend = change one URL, not the code.
+
+ THE FOUR PACKAGES IN THIS PROJECT
+
+   @opentelemetry/api
+     The thin interface your code imports: trace.getTracer(),
+     tracer.startActiveSpan(), trace.getActiveSpan(), span.setAttribute().
+     If no SDK is running, every call is a safe no-op. That is why
+     libraries can depend on the API without forcing tracing on anyone.
+
+   @opentelemetry/sdk-node
+     The engine. It creates the real span objects, generates trace and
+     span IDs, keeps track of the "current span" across await, batches
+     finished spans, and hands them to the exporter.
+
+   @opentelemetry/auto-instrumentations-node
+     A bundle of plugins that patch common modules when they load:
+     http, express, pg, mysql, mongodb, redis, and more. That is how the
+     "GET /checkout" root span appears without you writing it. We turn
+     off the fs plugin (too noisy) and the pino plugin (we add trace_id
+     ourselves).
+
+   @opentelemetry/exporter-trace-otlp-grpc
+     Sends batches of spans over gRPC in OTLP format to
+     OTEL_EXPORTER_OTLP_ENDPOINT (http://jaeger:4317 in Docker).
+
+ KEY CONCEPTS
+   Trace     The whole journey of one request. Has a 32-hex trace_id.
+   Span      One timed step inside the trace: name, start, end, parent,
+             attributes (key/values), status (OK/ERROR), events
+             (e.g. a recorded exception).
+   Context   "Which span is active right now?" Node's AsyncLocalStorage
+             carries it across await and callbacks, so child spans
+             attach to the right parent automatically.
+   Propagation
+             When the app calls another service over HTTP, the http
+             plugin adds a "traceparent" header. The other service
+             continues the SAME trace. That is distributed tracing.
+
+ WHY IT MUST LOAD FIRST
+   Auto-instrumentation works by patching modules when they are
+   required. If Express is required before the SDK starts, it is never
+   patched. Hence: node --require ./src/tracing.js src/app.js
+
+ HOW OUR CODE USES IT (from app.js)
+
+     const { trace, SpanStatusCode } = require('@opentelemetry/api');
+     const tracer = trace.getTracer('checkout-service');
+
+     await tracer.startActiveSpan('charge_card', async (span) => {
+       try {
+         span.setAttribute('payment.declined', true);   // add context
+         throw new Error('payment gateway timeout');
+       } catch (err) {
+         span.recordException(err);                     // attach error
+         span.setStatus({ code: SpanStatusCode.ERROR });
+         throw err;
+       } finally {
+         span.end();                                    // always end it
+       }
+     });
+
+ WHAT THE RESULT LOOKS LIKE IN JAEGER
+
+     GET /checkout              |=============================|  310 ms
+       validate_cart            |==|                             28 ms
+       charge_card                 |=========================|  280 ms  ERROR
+
+ NOTE: OTel can also produce metrics and logs. This repo uses prom-client
+ and pino for those because they are the simplest, most common choice in
+ Node. A later step could move everything to OTel.
+
+
+ ---------------------------------------------------------------------------
+ 2.2  PINO  (logs)
+ ---------------------------------------------------------------------------
+
+ WHAT IT IS
+   pino is a structured logger for Node.js and one of the fastest. It
+   writes every log entry as ONE JSON object on ONE line to stdout.
+
+ WHY JSON INSTEAD OF console.log
+   console.log("checkout failed for 3 items")
+     -> plain text. You can only grep for words.
+
+   logger.error({ items: 3, error: 'timeout' }, 'checkout failed')
+     -> {"level":"error","items":3,"error":"timeout","msg":"checkout failed",...}
+     -> every field is searchable and filterable in Loki, Elasticsearch,
+        CloudWatch, etc. ("show all errors where items > 2").
+
+ HOW TO CALL IT
+   First argument  = object with fields (optional)
+   Second argument = human-readable message
+
+     logger.info('server started');
+     logger.info({ port: 8000 }, 'server started');
+     logger.error({ error: err.message }, 'checkout failed');
+
+ LEVELS (lowest to highest)
+
+     trace (10)  debug (20)  info (30)  warn (40)  error (50)  fatal (60)
+
+   LOG_LEVEL=info prints info and above; debug and trace are dropped.
+   Set LOG_LEVEL=debug in docker-compose.yml to see more.
+
+ WHAT OUR logger.js CONFIGURES
+   base       Adds "service":"checkout-service" to every line.
+   timestamp  ISO time, e.g. "2026-10-23T11:32:41.938Z".
+   formatters Writes level as text ("error") instead of a number (50).
+   mixin()    Runs for every line. Asks OpenTelemetry for the active span
+              and adds trace_id and span_id. THIS IS THE BRIDGE between
+              logs and traces.
+
+ EXAMPLE OUTPUT
+
+     {"level":"error","time":"2026-10-23T11:32:42.511Z","service":"checkout-service","trace_id":"857b0e8d917d32d24c861eb190fafa9a","span_id":"325dcb219024cd27","error":"payment gateway timeout","msg":"checkout failed"}
+
+ WHY IT IS FAST
+   It does almost no formatting in the app. Pretty colors are done by a
+   separate tool, pino-pretty, only in development:
+
+     npm run dev
+
+   In production, raw JSON goes to stdout and a log shipper (Docker,
+   Fluent Bit, Promtail, the OTel Collector) moves it to storage.
+
+ USEFUL EXTRA: CHILD LOGGERS
+   Attach fields once, reuse everywhere:
+
+     const orderLog = logger.child({ orderId: 'A-1001' });
+     orderLog.info('payment started');
+     orderLog.info('payment done');
+     // both lines contain "orderId":"A-1001"
+
+
+ ---------------------------------------------------------------------------
+ 2.3  PROM-CLIENT  (metrics)
+ ---------------------------------------------------------------------------
+
+ WHAT IT IS
+   prom-client is the standard Prometheus client library for Node.js.
+   It keeps numbers IN MEMORY inside the app and prints them as text
+   when someone requests /metrics. It never sends data anywhere itself;
+   Prometheus comes and pulls it every 15 seconds.
+
+ METRIC TYPES
+
+   Counter    Only goes up (resets to 0 when the app restarts).
+              Use for: requests, errors, jobs processed.
+              Our metric: http_requests_total
+              Call: httpRequests.inc({ method, route, status })
+
+   Gauge      Goes up and down. Current value of something.
+              Use for: memory, queue length, active connections.
+              Example: process_resident_memory_bytes (built-in)
+              Call: gauge.set(42), gauge.inc(), gauge.dec()
+
+   Histogram  Counts observations into buckets of a value range.
+              Use for: latency, payload size. Enables p50/p95/p99.
+              Our metric: http_request_duration_seconds
+              Call: const end = httpLatency.startTimer(); ... end(labels)
+
+   Summary    Computes percentiles inside the app. Exists in prom-client
+              but is NOT used here: its percentiles cannot be combined
+              across several app instances. Prefer histograms.
+
+ LABELS
+   Labels split one metric into series:
+     http_requests_total{route="/checkout",status="200"}
+     http_requests_total{route="/checkout",status="500"}
+   Every unique label combination = one stored time series. Use only
+   values with a small fixed set (method, route template, status code).
+   Never user IDs, emails, or full URLs.
+
+ REGISTRY AND DEFAULT METRICS
+   new client.Registry()          a container holding all our metrics;
+                                  register.metrics() prints them.
+   client.collectDefaultMetrics() adds ~40 Node/process metrics for free:
+                                  event loop lag, heap, RSS, CPU, GC,
+                                  open handles.
+
+ WHAT /metrics RETURNS (example from this app, /checkout lines only)
+
+   Try it yourself:
+
+     curl -s http://localhost:8000/metrics | grep http_request
+
+   Output:
+
+     # HELP http_requests_total Total HTTP requests
+     # TYPE http_requests_total counter
+     http_requests_total{method="GET",route="/checkout",status="200"} 6
+     # HELP http_request_duration_seconds HTTP request latency in seconds
+     # TYPE http_request_duration_seconds histogram
+     http_request_duration_seconds_bucket{le="0.05",method="GET",route="/checkout"} 0
+     http_request_duration_seconds_bucket{le="0.1",method="GET",route="/checkout"} 0
+     http_request_duration_seconds_bucket{le="0.25",method="GET",route="/checkout"} 2
+     http_request_duration_seconds_bucket{le="0.5",method="GET",route="/checkout"} 6
+     http_request_duration_seconds_bucket{le="1",method="GET",route="/checkout"} 6
+     http_request_duration_seconds_bucket{le="2.5",method="GET",route="/checkout"} 6
+     http_request_duration_seconds_bucket{le="5",method="GET",route="/checkout"} 6
+     http_request_duration_seconds_bucket{le="+Inf",method="GET",route="/checkout"} 6
+     http_request_duration_seconds_sum{method="GET",route="/checkout"} 1.73
+     http_request_duration_seconds_count{method="GET",route="/checkout"} 6
+
+ HOW TO READ THE HISTOGRAM LINES
+   Buckets are CUMULATIVE: le means "less than or equal to".
+     le="0.25" -> 2   two requests took <= 0.25 s
+     le="0.5"  -> 6   all six took <= 0.5 s
+                      so four took between 0.25 and 0.5 s
+     _sum      -> total seconds of all requests (1.73)
+     _count    -> number of requests (6)
+     _sum / _count = average latency (~0.29 s)
+   Prometheus runs histogram_quantile() over these buckets to draw the
+   p50/p95/p99 lines in Grafana.
+
+ WHY COUNTERS ONLY GO UP
+   The app reports the running total (e.g. 6, then 9, then 14). Prometheus
+   computes the per-second speed itself with rate(). If the app restarts
+   and the counter goes back to 0, rate() detects the reset and handles
+   it, so graphs stay correct.
+
+
+ ---------------------------------------------------------------------------
+ 2.4  HOW THE THREE WORK TOGETHER ON ONE REQUEST
+ ---------------------------------------------------------------------------
+
+   One failed /checkout produces:
+
+     prom-client  -> http_requests_total{status="500"} goes from 29 to 30
+                     (tells you THAT errors are happening, and how many)
+
+     pino         -> {"level":"error","msg":"checkout failed",
+                      "error":"payment gateway timeout",
+                      "trace_id":"857b0e8d..."}
+                     (tells you WHAT happened)
+
+     OpenTelemetry-> trace 857b0e8d...: charge_card took 280 ms and ended
+                     with ERROR
+                     (tells you WHERE in the request, and how long each
+                      step took)
+
+   The trace_id is the shared key that connects the log line to the trace.
+
+
+===============================================================================
+ 3. WHAT EACH COMPONENT DOES
+===============================================================================
+
+ ---------------------------------------------------------------------------
+ app/src/tracing.js   (OpenTelemetry SDK)
+ ---------------------------------------------------------------------------
+   - Loaded BEFORE the app (node --require ./src/tracing.js), so it can
+     patch Express and HTTP and create spans automatically.
+   - Sends finished spans in batches to Jaeger at OTEL_EXPORTER_OTLP_ENDPOINT
+     (http://jaeger:4317 inside Docker).
+   - Names the service "checkout-service" (the name you pick in Jaeger).
+   - On SIGTERM/SIGINT it flushes the remaining spans before exiting.
+
+ ---------------------------------------------------------------------------
+ app/src/logger.js   (pino)
+ ---------------------------------------------------------------------------
+   - Writes one JSON object per line to stdout.
+   - Adds service, level, time, and - if a span is active - trace_id and
+     span_id to every line.
+   - Example line:
+
+     {"level":"info","time":"2026-10-23T11:32:41.938Z","service":"checkout-service","trace_id":"25325bdcb979756b742571d0bc9fe6e3","span_id":"dea34a937f021c51","items":3,"msg":"checkout completed"}
+
+ ---------------------------------------------------------------------------
+ app/src/metrics.js   (prom-client)
+ ---------------------------------------------------------------------------
+   - http_requests_total{method,route,status}
+       COUNTER. +1 for every finished request. Only goes up.
+   - http_request_duration_seconds{method,route}
+       HISTOGRAM. Counts requests into latency buckets:
+       0.05, 0.1, 0.25, 0.5, 1, 2.5, 5 seconds.
+       Used to compute p50/p95/p99.
+   - Default Node metrics (collectDefaultMetrics):
+       nodejs_eventloop_lag_p99_seconds, process_resident_memory_bytes,
+       nodejs_heap_size_used_bytes, process_cpu_seconds_total, GC, handles.
+   - The middleware labels requests by route TEMPLATE (e.g. /checkout),
+     not raw URL, to keep cardinality low. Unknown paths (404) get
+     route="unmatched". /metrics itself is not counted.
+
+ ---------------------------------------------------------------------------
+ app/src/app.js   (Express routes)
+ ---------------------------------------------------------------------------
+   - GET /checkout   Demo business endpoint. Two custom spans:
+                       validate_cart : 10-50 ms
+                       charge_card   : 50-400 ms, fails ~10% of the time
+                     Success -> HTTP 200 + info log
+                     Failure -> HTTP 500 + error log + span marked ERROR
+   - GET /health     Returns {"status":"up"}. Used by CI.
+   - GET /metrics    Prometheus scrape endpoint.
+
+ ---------------------------------------------------------------------------
+ app/Dockerfile
+ ---------------------------------------------------------------------------
+   - Node 22 Alpine image, installs production dependencies from
+     package-lock.json (npm ci), runs as the non-root "node" user.
+
+ ---------------------------------------------------------------------------
+ Jaeger   (jaegertracing/all-in-one)
+ ---------------------------------------------------------------------------
+   - Receives traces on 4317 (gRPC) and 4318 (HTTP).
+   - UI at http://localhost:16686
+   - Stores traces IN MEMORY: restarting Jaeger erases them.
+
+ ---------------------------------------------------------------------------
+ Prometheus   (observability/prometheus/)
+ ---------------------------------------------------------------------------
+   - prometheus.yml : scrape app:8000/metrics every 15s; evaluate rules
+                      every 15s; load alerts.yml.
+   - alerts.yml     : HighErrorRate, HighLatencyP95, NodeEventLoopLag.
+   - UI at http://localhost:9090
+       Status -> Targets : is the app being scraped? (should be UP)
+       Alerts            : alert states
+       Graph             : run PromQL by hand
+   - No Alertmanager is configured, so alerts are visible in the UI but
+     do not send notifications.
+
+ ---------------------------------------------------------------------------
+ Grafana   (observability/grafana/)
+ ---------------------------------------------------------------------------
+   - provisioning/datasources/datasources.yml : creates the "Prometheus"
+     and "Jaeger" data sources at startup.
+   - provisioning/dashboards/dashboards.yml   : tells Grafana to load
+     dashboards from /var/lib/grafana/dashboards.
+   - dashboards/checkout-service.json          : the dashboard itself.
+   - UI at http://localhost:3000 (admin / admin).
+   - Edits made in the UI are lost when the container is recreated.
+     To keep a change: Dashboard settings -> JSON Model -> copy into
+     checkout-service.json and commit.
+
+ ---------------------------------------------------------------------------
+ Supporting files
+ ---------------------------------------------------------------------------
+   - docker-compose.yml       : starts all 4 containers on one network, so
+                                they reach each other by name (app,
+                                jaeger, prometheus).
+   - scripts/load-test.sh     : sends N requests (default 300, ~2 req/s)
+                                and prints a count per status code.
+   - Makefile                 : shortcuts (up, down, logs, load, validate).
+   - .github/workflows/ci.yml : on every push, validates Prometheus config,
+                                checks dashboard JSON, starts the stack and
+                                smoke-tests /health and /metrics.
+
+
+===============================================================================
+ 4. THE LIFE OF ONE REQUEST
+===============================================================================
+
+ curl http://localhost:8000/checkout
+
+   t=0 ms     Express receives the request.
+              - OpenTelemetry auto-instrumentation starts the root span
+                "GET /checkout" and creates a trace_id.
+              - Metrics middleware starts a latency timer.
+
+   t=~1 ms    validate_cart span starts (child of the root span).
+              Attribute cart.items = 1..5. Sleeps 10-50 ms. Span ends.
+
+   t=~30 ms   charge_card span starts. Sleeps 50-400 ms.
+              90%: succeeds -> span ends OK.
+              10%: throws "payment gateway timeout" ->
+                   exception recorded on span, status = ERROR.
+
+   t=~250 ms  Response sent.
+              - Success: log "checkout completed" (info), HTTP 200.
+              - Failure: log "checkout failed" (error), HTTP 500.
+              Both log lines carry the trace_id.
+
+   on finish  Metrics middleware:
+              - http_requests_total{route="/checkout",status="200|500"} += 1
+              - latency observed into the histogram buckets.
+              Root span ends; trace is queued for export.
+
+   +~5 s      SDK sends the batch of spans to Jaeger -> searchable in UI.
+
+   +0-15 s    Prometheus scrapes /metrics and stores the new counter values.
+
+   +0-10 s    Grafana refreshes and redraws the panels.
+
+
+===============================================================================
+ 5. TIMING: WHEN DATA SHOWS UP WHERE
+===============================================================================
+
+   Signal / view                  Delay after the event
+   -----------------------------  ------------------------------------------
+   Log line (docker logs)         Immediate
+   Trace in Jaeger                ~5 seconds (batch export)
+   Raw counter in Prometheus      0-15 seconds (scrape interval)
+   Grafana panel refresh          every 10 seconds
+   "Requests per second" panel    smooths over 1 minute
+   Error rate / latency panels    smooth over 5 minutes
+   Alerts                         condition must hold for 5-10 minutes
+
+ Practical consequence: the dashboard REACTS GRADUALLY. If you stop all
+ traffic, the "Requests per second" line takes ~1 minute to reach zero,
+ and the error rate / latency panels take ~5 minutes to go empty.
+ This is normal - rate(...[5m]) is an average over the last 5 minutes.
+
+
+===============================================================================
+ 6. READING THE GRAFANA DASHBOARD, PANEL BY PANEL
+===============================================================================
+
+ Open: http://localhost:3000 -> Dashboards -> Checkout Service
+ Default time range: last 15 minutes. Auto refresh: 10 seconds.
+
+ Expected values below assume the default load test:
+
+   ./scripts/load-test.sh
+
+ Each loop iteration takes ~0.45 s (request ~0.25 s + sleep 0.2 s), so
+ roughly 2 requests per second.
+
+ ---------------------------------------------------------------------------
+ PANEL 1 - Requests per second (by status)          [top left]
+ ---------------------------------------------------------------------------
+   Query:   sum by (status) (rate(http_requests_total[1m]))
+   Meaning: TRAFFIC. How many requests per second finish, one line per
+            HTTP status code.
+
+   Normal in this demo:
+     "200" line  ~2.0 req/s
+     "500" line  ~0.2 req/s   (about 10% of total)
+     "404" line  appears only if something calls an unknown path
+
+   How to interpret changes:
+     Both lines rise together      -> more traffic (more clients/load)
+     Both lines drop to 0          -> traffic stopped OR app is down
+                                      (check Prometheus Targets)
+     200 drops, 500 rises          -> requests are failing; check Panel 2
+     Total flat but 500 grows      -> same traffic, worse reliability
+     Spiky / sawtooth              -> bursty clients or app restarting
+     Line has gaps                 -> scrapes failed (app unreachable)
+
+ ---------------------------------------------------------------------------
+ PANEL 2 - Error rate (%)                           [top right]
+ ---------------------------------------------------------------------------
+   Query:   100 * sum(rate(http_requests_total{status=~"5.."}[5m]))
+                / sum(rate(http_requests_total[5m]))
+   Meaning: ERRORS. Share of requests that returned 5xx over the last
+            5 minutes. A single number (most recent value).
+
+   Normal in this demo: ~8-12%  (the code fails 10% on purpose)
+   Real-world guide:    < 0.1% good, 1% concerning, > 5% incident
+
+   How to interpret changes:
+     Number rises                  -> more requests failing; open Jaeger,
+                                      search error=true, read the
+                                      exception on charge_card
+     "No data"                     -> no traffic in last 5 min (0/0)
+                                      - not an error
+     Jumps around a lot            -> low traffic: few requests means one
+                                      failure moves the % a lot
+     Rises while Panel 1 total
+     drops                         -> clients may be giving up / retrying
+
+   Alert link: HighErrorRate fires when this is > 5% for 5 minutes.
+   In this demo it WILL fire if load runs long enough (see section 9).
+
+ ---------------------------------------------------------------------------
+ PANEL 3 - Latency p50 / p95 / p99                  [middle left]
+ ---------------------------------------------------------------------------
+   Query:   histogram_quantile(0.50 | 0.95 | 0.99,
+              sum(rate(http_request_duration_seconds_bucket[5m])) by (le))
+   Meaning: DURATION. How long requests take.
+            p50 = half of requests are faster than this (typical user)
+            p95 = 95% are faster; the slowest 1 in 20 is slower
+            p99 = the slowest 1 in 100 is slower (worst-case users)
+
+   Normal in this demo:
+     p50  ~0.25-0.28 s
+     p95  ~0.45-0.48 s
+     p99  ~0.48-0.50 s
+
+   IMPORTANT - bucket estimation:
+     Percentiles are ESTIMATED from buckets (..0.25, 0.5, 1..). Inside a
+     bucket Prometheus assumes values are spread evenly. Real max latency
+     here is ~0.45 s, but p99 can show ~0.49 s because it is interpolated
+     inside the 0.25-0.5 bucket. Trust trends more than exact decimals.
+     For more precision, add buckets (e.g. 0.3, 0.4) in metrics.js.
+
+   How to interpret changes:
+     All three rise together       -> everything slower: overload, slow
+                                      dependency, CPU starvation, GC
+     Only p99 rises                -> a minority of requests is slow:
+                                      timeouts, retries, lock contention,
+                                      one slow downstream call
+     p50 rises, p99 stable         -> the common path got slower
+                                      (e.g. a new code change)
+     Gap p50 -> p99 widens         -> less predictable performance
+     Lines disappear               -> no traffic in last 5 minutes
+
+   Finding the cause: in Jaeger, sort traces by "Longest First" and look
+   at which child span (validate_cart or charge_card) is wide.
+
+   Alert link: HighLatencyP95 fires when p95 > 0.5 s for 10 minutes.
+
+ ---------------------------------------------------------------------------
+ PANEL 4 - Event loop lag p99                       [middle right]
+ ---------------------------------------------------------------------------
+   Query:   nodejs_eventloop_lag_p99_seconds
+   Meaning: SATURATION of the Node.js process. Node runs JavaScript on a
+            single thread. Lag = how long a ready callback waits before
+            it can run. It is the Node equivalent of "CPU is maxed".
+
+   Normal: ~0.01-0.02 s (10-20 ms), flat.
+
+   How to interpret changes:
+     Steady, low                   -> healthy
+     Spikes > 0.1 s                -> something blocked the thread:
+                                      sync file I/O, big JSON.parse,
+                                      heavy loops, crypto, regex
+     Rises with traffic            -> the process is near its CPU limit;
+                                      scale out (more instances)
+     Lag high AND latency high     -> the slowness is inside YOUR process,
+                                      not in a dependency
+     Lag low BUT latency high      -> the app is waiting on something
+                                      external (DB, API) - look at traces
+
+   Note: our sleep() calls are timers, not blocking, so lag stays low even
+   though requests take 250 ms. That is exactly the healthy case.
+
+   Alert link: NodeEventLoopLag fires when > 0.2 s for 5 minutes.
+
+ ---------------------------------------------------------------------------
+ PANEL 5 - Memory (resident)                        [bottom, full width]
+ ---------------------------------------------------------------------------
+   Query:   process_resident_memory_bytes
+   Meaning: RAM used by the Node process (RSS), as the OS sees it.
+
+   Normal: ~60-120 MB, small ups and downs.
+
+   How to interpret changes:
+     Sawtooth (up, drop, up, drop) -> normal garbage collection
+     Flat plateau                  -> stable, healthy
+     Step up under load, then
+     flat                          -> normal: caches/buffers warmed up
+     Steady climb that never
+     drops back                    -> MEMORY LEAK (unbounded arrays, maps,
+                                      listeners, closures). Will end in
+                                      out-of-memory crash
+     Sudden drop to ~0 / gap       -> process restarted (crash or deploy)
+
+ ---------------------------------------------------------------------------
+ Reading the panels TOGETHER (quick diagnosis table)
+ ---------------------------------------------------------------------------
+
+   Traffic   Errors    Latency   Loop lag  Memory     Likely situation
+   -------   -------   -------   --------  ---------  ----------------------
+   normal    normal    normal    low       stable     Healthy
+   UP        normal    UP        UP        stable     Overloaded - scale out
+   normal    UP        normal    low       stable     Dependency failing fast
+   normal    UP        UP        low       stable     Dependency slow/timeouts
+   normal    normal    UP        UP        stable     Blocking code in app
+   normal    normal    UP        UP        CLIMBING   Memory leak -> GC churn
+   DROP      no data   no data   no data   gap        App down / not scraped
+   DROP      normal    normal    low       stable     Upstream sent less traffic
+
+
+===============================================================================
+ 7. EXPERIMENTS: MAKE THE DASHBOARD CHANGE ON PURPOSE
+===============================================================================
+
+ Start the stack first:
+
+   make up
+
+ Wait ~30 seconds, then try these. Watch the dashboard after each.
+
+ ---------------------------------------------------------------------------
+ A. Baseline traffic (~2 req/s for ~2 minutes)
+ ---------------------------------------------------------------------------
+
+   ./scripts/load-test.sh
+
+   Expect: Panel 1 rises to ~2 req/s within a minute. Panel 2 ~10%.
+   Panel 3 lines appear. Script prints something like:
+       270 200
+        30 500
+
+ ---------------------------------------------------------------------------
+ B. Long run (long enough for the error alert to fire, ~15 minutes)
+ ---------------------------------------------------------------------------
+
+   ./scripts/load-test.sh http://localhost:8000/checkout 2000
+
+   Expect: http://localhost:9090/alerts shows HighErrorRate go
+   Inactive -> Pending (after ~5 min of data) -> Firing (5 min later).
+
+ ---------------------------------------------------------------------------
+ C. Double the traffic (two load generators in parallel)
+ ---------------------------------------------------------------------------
+
+   ./scripts/load-test.sh http://localhost:8000/checkout 600 &
+   ./scripts/load-test.sh http://localhost:8000/checkout 600 &
+   wait
+
+   Expect: Panel 1 ~4 req/s. Error rate and latency unchanged
+   (the app is not stressed). Event loop lag stays low.
+
+ ---------------------------------------------------------------------------
+ D. Stop the traffic
+ ---------------------------------------------------------------------------
+
+   Press Ctrl+C in the load-test terminal.
+
+   Expect: Panel 1 slopes down to 0 over ~1 minute. Panels 2 and 3 show
+   "No data" after ~5 minutes. Panels 4 and 5 keep going (the process
+   is still alive).
+
+ ---------------------------------------------------------------------------
+ E. Kill the app (outage)
+ ---------------------------------------------------------------------------
+
+   docker compose stop app
+
+   Expect: all panels stop updating / show gaps. Prometheus
+   Status -> Targets shows checkout-service DOWN. This query returns 0:
+
+   up{job="checkout-service"}
+
+   Bring it back:
+
+   docker compose start app
+
+   Memory (Panel 5) restarts from a low value - that is what a restart
+   looks like.
+
+ ---------------------------------------------------------------------------
+ F. Raise the error rate to 50%
+ ---------------------------------------------------------------------------
+
+   In app/src/app.js change:
+
+     if (Math.random() < 0.1) {
+
+   to:
+
+     if (Math.random() < 0.5) {
+
+   Then rebuild and generate traffic:
+
+   make up
+   ./scripts/load-test.sh
+
+   Expect: Panel 1 "500" line about as high as "200". Panel 2 ~50%.
+
+ ---------------------------------------------------------------------------
+ G. Make the payment step slow (latency incident)
+ ---------------------------------------------------------------------------
+
+   In app/src/app.js change:
+
+     await sleep(rand(50, 400));
+
+   to:
+
+     await sleep(rand(500, 1500));
+
+   make up
+   ./scripts/load-test.sh
+
+   Expect: all three latency lines jump to ~1-1.5 s. Event loop lag stays
+   LOW (waiting, not computing). In Jaeger, charge_card spans are wide.
+   This is the "dependency is slow" pattern.
+
+ ---------------------------------------------------------------------------
+ H. Block the event loop (CPU / saturation incident)
+ ---------------------------------------------------------------------------
+
+   In app/src/app.js, add this as the first line inside the /checkout
+   handler (right after "app.get('/checkout', async (req, res) => {"):
+
+     const stop = Date.now() + 200; while (Date.now() < stop) {}
+
+   make up
+   ./scripts/load-test.sh
+
+   Expect: Panel 4 lag jumps well above 0.1 s. Latency rises too.
+   This is the "my own code is the bottleneck" pattern.
+   REMOVE the line afterwards and run make up again.
+
+
+===============================================================================
+ 8. INVESTIGATING A PROBLEM: DASHBOARD -> ALERT -> TRACE -> LOG
+===============================================================================
+
+ Step 1 - Notice (Grafana)
+   A panel changes: e.g. error rate jumps to 15%.
+   Note the TIME it started.
+
+ Step 2 - Confirm scope (Prometheus, http://localhost:9090)
+   Which route and status code?
+
+   sum by (route, status) (rate(http_requests_total[5m]))
+
+   Is any alert pending or firing? -> http://localhost:9090/alerts
+
+ Step 3 - Find example requests (Jaeger, http://localhost:16686)
+   Service: checkout-service
+   Tags:    error=true
+   Click "Find Traces". Open one.
+   - The red span is where it failed (charge_card).
+   - Expand it -> Logs/Events show the exception:
+     "payment gateway timeout".
+   - For latency problems: Search with "Min Duration" = 400ms, or sort
+     by "Longest First", and see which span is widest.
+
+   Same thing inside Grafana: Explore -> data source "Jaeger" -> Search.
+
+ Step 4 - Read the logs for that trace
+   Copy the Trace ID from Jaeger, then:
+
+   docker compose logs app | grep <trace_id>
+
+   All error logs:
+
+   docker compose logs app | grep '"level":"error"'
+
+   Pretty-print logs (needs Node on your machine):
+
+   docker compose logs --no-log-prefix app | npx pino-pretty
+
+   Or go the other way: copy a trace_id from a log line and paste it into
+   the "Lookup by Trace ID" box at the top of the Jaeger UI.
+
+ Step 5 - Fix, deploy, verify
+   After the fix, watch the same panel return to normal. Remember the
+   5-minute window: full recovery shows up ~5 minutes after the fix.
+
+
+===============================================================================
+ 9. ALERTS
+===============================================================================
+
+ Defined in observability/prometheus/alerts.yml. View at
+ http://localhost:9090/alerts
+
+   Alert             Condition                          Severity   Panel
+   ----------------  ---------------------------------  ---------  -----
+   HighErrorRate     5xx share > 5% for 5 min           critical   2
+   HighLatencyP95    p95 > 0.5 s for 10 min             warning    3
+   NodeEventLoopLag  loop lag p99 > 0.2 s for 5 min     warning    4
+
+ Alert states:
+   Inactive -> condition is false
+   Pending  -> condition is true, but not yet for the full "for:" time
+   Firing   -> condition has been true for the full duration
+
+ Why "for:"? It stops alerts from firing on short blips.
+
+ In this demo:
+   - HighErrorRate fires during long load runs (10% > 5%). Intentional:
+     it shows the full alert lifecycle. Use experiment B.
+   - HighLatencyP95 needs experiment G.
+   - NodeEventLoopLag needs experiment H.
+
+ Notifications: none. To get Slack/email/PagerDuty, add Alertmanager
+ or use Grafana Alerting.
+
+ Validate alert rule syntax after editing:
+
+   make validate
+
+
+===============================================================================
+ 10. TROUBLESHOOTING
+===============================================================================
+
+ Dashboard says "No data" everywhere
+   - Generate traffic: ./scripts/load-test.sh
+   - Check the scrape: http://localhost:9090 -> Status -> Targets
+   - Check time range in Grafana (top right): "Last 15 minutes"
+
+ Prometheus target is DOWN
+   docker compose ps
+   docker compose logs app
+
+ No traces in Jaeger
+   - Wait 5-10 seconds (batch export).
+   - Make sure the Service dropdown shows "checkout-service"; if not,
+     check the endpoint the app uses:
+     docker compose exec app printenv OTEL_EXPORTER_OTLP_ENDPOINT
+     (must be http://jaeger:4317)
+   - Jaeger was restarted? Traces are in memory; old ones are gone.
+
+ Port already in use (3000, 9090, 16686, 4317, 8000)
+   Another program uses it. Stop it, or change the left side of the
+   port mapping in docker-compose.yml, e.g. "3001:3000".
+
+ Code change not visible
+   The app runs from a Docker image. Rebuild:
+
+   make up
+
+ Dashboard edits disappeared
+   Grafana has no persistent volume. Export via Dashboard settings ->
+   JSON Model and save into
+   observability/grafana/dashboards/checkout-service.json
+
+ Start completely fresh
+
+   make clean
+   make up
+
+
+===============================================================================
+ 11. GLOSSARY
+===============================================================================
+
+ Trace        The full journey of one request, made of spans.
+ Span         One timed operation (e.g. charge_card) with start, end,
+              attributes and status.
+ trace_id     Unique ID of a trace; also printed in logs to link them.
+ OTLP         OpenTelemetry Protocol - how traces are sent to Jaeger.
+ OTel API     Functions your code calls to create spans (no-op without SDK).
+ OTel SDK     The engine that records spans and sends them to a backend.
+ Exporter     The SDK part that ships data to a backend (OTLP -> Jaeger).
+ Structured   Logs written as key/value JSON instead of free text (pino).
+   logging
+ Registry     prom-client container that holds metrics for /metrics.
+ Scrape       Prometheus fetching /metrics on a schedule (15s here).
+ Counter      Metric that only increases (requests_total).
+ Gauge        Metric that goes up and down (memory, lag).
+ Histogram    Metric that counts values into buckets (latency).
+ rate()       Per-second increase of a counter, averaged over a window.
+ [1m] / [5m]  The averaging window. Bigger = smoother but slower to react.
+ p50/p95/p99  Percentiles: 50/95/99% of requests are faster than this.
+ Cardinality  Number of unique label combinations. Keep it low.
+ RED          Rate, Errors, Duration - the 3 service health signals
+              (Panels 1, 2, 3).
+ USE          Utilization, Saturation, Errors - resource health
+              (Panels 4, 5).
+ SLO          Target for a metric, e.g. "99.9% of requests succeed".
+ Event loop   Node's single thread that runs all JavaScript callbacks.
+ RSS          Resident Set Size - RAM held by the process.
+
+===============================================================================
+ Quick reference URLs
+===============================================================================
+
+   App         http://localhost:8000/checkout
+   Metrics     http://localhost:8000/metrics
+   Prometheus  http://localhost:9090
+   Alerts      http://localhost:9090/alerts
+   Jaeger      http://localhost:16686
+   Grafana     http://localhost:3000   (admin / admin)
+
+===============================================================================
