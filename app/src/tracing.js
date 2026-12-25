@@ -19,11 +19,7 @@ const sdk = new NodeSDK({
 sdk.start();
 console.log('OpenTelemetry tracing initialized');
 
-const shutdown = () => {
-  sdk.shutdown()
-    .then(() => console.log('Tracing shut down'))
-    .catch((err) => console.error('Error shutting down tracing', err))
-    .finally(() => process.exit(0));
-};
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
+// Flushes pending spans. Called by app.js once the HTTP server has drained.
+const shutdownTracing = () => sdk.shutdown();
+
+module.exports = { shutdownTracing };

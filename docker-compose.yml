@@ -12,15 +12,18 @@ services:
       - jaeger
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.17.0
     container_name: prometheus
     ports:
       - "9090:9090"
     volumes:
       - ./observability/prometheus:/etc/prometheus
+    extra_hosts:
+      # lets Prometheus scrape an app running on the host (needed on Linux)
+      - "host.docker.internal:host-gateway"
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.4.1
     container_name: grafana
     ports:
       - "3000:3000"
@@ -34,11 +37,11 @@ services:
       - jaeger
 
   jaeger:
-    image: jaegertracing/all-in-one:latest
+    # Keep at 2.20.x: 2.21 removed the /api/services and /api/traces search
+    # endpoints that the Grafana Jaeger data source depends on.
+    image: jaegertracing/jaeger:2.20.0
     container_name: jaeger
     ports:
       - "16686:16686"
       - "4317:4317"
       - "4318:4318"
-    environment:
-      - COLLECTOR_OTLP_ENABLED=true

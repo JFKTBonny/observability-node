@@ -365,7 +365,7 @@
    - Sends finished spans in batches to Jaeger at OTEL_EXPORTER_OTLP_ENDPOINT
      (http://jaeger:4317 inside Docker).
    - Names the service "checkout-service" (the name you pick in Jaeger).
-   - On SIGTERM/SIGINT it flushes the remaining spans before exiting.
+   - Exports shutdownTracing(), which app.js calls to flush remaining spans.
 
  ---------------------------------------------------------------------------
  app/src/logger.js   (pino)
@@ -403,6 +403,8 @@
                      Failure -> HTTP 500 + error log + span marked ERROR
    - GET /health     Returns {"status":"up"}. Used by CI.
    - GET /metrics    Prometheus scrape endpoint.
+   - On SIGTERM/SIGINT: stops accepting connections, lets in-flight
+     requests finish (max 5 s), flushes traces, then exits.
 
  ---------------------------------------------------------------------------
  app/Dockerfile
@@ -411,7 +413,7 @@
      package-lock.json (npm ci), runs as the non-root "node" user.
 
  ---------------------------------------------------------------------------
- Jaeger   (jaegertracing/all-in-one)
+ Jaeger   (jaegertracing/jaeger, v2)
  ---------------------------------------------------------------------------
    - Receives traces on 4317 (gRPC) and 4318 (HTTP).
    - UI at http://localhost:16686
@@ -422,7 +424,7 @@
  ---------------------------------------------------------------------------
    - prometheus.yml : scrape app:8000/metrics every 15s; evaluate rules
                       every 15s; load alerts.yml.
-   - alerts.yml     : HighErrorRate, HighLatencyP95, NodeEventLoopLag.
+   - alerts.yml     : ServiceDown, HighErrorRate, HighLatencyP95, NodeEventLoopLag.
    - UI at http://localhost:9090
        Status -> Targets : is the app being scraped? (should be UP)
        Alerts            : alert states
@@ -735,6 +737,8 @@
 
    up{job="checkout-service"}
 
+   After ~1 minute the ServiceDown alert fires.
+
    Bring it back:
 
    docker compose start app
@@ -854,6 +858,7 @@
 
    Alert             Condition                          Severity   Panel
    ----------------  ---------------------------------  ---------  -----
+   ServiceDown       scrape target down for 1 min       critical   -
    HighErrorRate     5xx share > 5% for 5 min           critical   2
    HighLatencyP95    p95 > 0.5 s for 10 min             warning    3
    NodeEventLoopLag  loop lag p99 > 0.2 s for 5 min     warning    4
@@ -866,6 +871,7 @@
  Why "for:"? It stops alerts from firing on short blips.
 
  In this demo:
+   - ServiceDown needs experiment E.
    - HighErrorRate fires during long load runs (10% > 5%). Intentional:
      it shows the full alert lifecycle. Use experiment B.
    - HighLatencyP95 needs experiment G.

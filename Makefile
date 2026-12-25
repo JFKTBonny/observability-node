@@ -15,7 +15,7 @@ load:
 	./scripts/load-test.sh
 
 validate:
-	docker run --rm -v "$(PWD)/observability/prometheus:/etc/prometheus" --entrypoint promtool prom/prometheus:latest check config /etc/prometheus/prometheus.yml
+	docker run --rm -v "$(PWD)/observability/prometheus:/etc/prometheus" --entrypoint promtool prom/prometheus:v3.17.0 check config /etc/prometheus/prometheus.yml
 
 clean:
 	docker compose down -v --rmi local

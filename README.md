@@ -25,6 +25,11 @@ docker compose up -d --build
 ./scripts/load-test.sh
 ```
 
+## Documentation
+
+Start with [docs/](docs/README.md). [Workflow.txt](Workflow.txt) is the detailed
+reference for the dashboard, libraries and experiments.
+
 ## Project layout
 
 - `app/` — Node.js service (Express)
@@ -35,6 +40,7 @@ docker compose up -d --build
 - `observability/prometheus/` — scrape config and alert rules
 - `observability/grafana/` — auto-provisioned data sources and dashboard
 - `scripts/` — helper scripts
+- `docs/` — concepts, hands-on tour, PromQL cookbook, extension guide, runbooks
 - `.github/workflows/` — CI: config validation + smoke test
 
 ## Endpoints
@@ -52,5 +58,8 @@ docker compose up -d prometheus grafana jaeger
 cd app && npm install && npm run dev
 ```
 
+Requires Node 22.15 or newer (`nvm use` picks it up from `.nvmrc`).
+
 Prometheus scrapes `app:8000` (the container). To scrape a local process,
-change the target to `host.docker.internal:8000`.
+change the target in `observability/prometheus/prometheus.yml` to
+`host.docker.internal:8000`, then run `docker compose restart prometheus`.

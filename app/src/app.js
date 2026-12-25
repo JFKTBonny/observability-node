@@ -1,4 +1,5 @@
 // app.js — Express routes
+const { shutdownTracing } = require('./tracing'); // already loaded via --require; keep first
 const express = require('express');
 const { trace, SpanStatusCode } = require('@opentelemetry/api');
 const logger = require('./logger');
@@ -53,4 +54,34 @@ app.get('/checkout', async (req, res) => {
 app.get('/health', (req, res) => res.json({ status: 'up' }));
 app.get('/metrics', metricsHandler);
 
-app.listen(PORT, () => logger.info({ port: PORT }, 'server started'));
+const server = app.listen(PORT, () => logger.info({ port: PORT }, 'server started'));
+
+// Graceful shutdown: stop accepting connections, let in-flight requests finish,
+// then flush traces. Limits fit inside Docker's default 10s stop grace period.
+const DRAIN_TIMEOUT_MS = 5000;
+const EXIT_TIMEOUT_MS = 9000;
+let shuttingDown = false;
+
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info({ signal }, 'shutting down');
+
+  setTimeout(() => {
+    logger.error('shutdown timed out, forcing exit');
+    process.exit(1);
+  }, EXIT_TIMEOUT_MS).unref();
+  setTimeout(() => server.closeAllConnections(), DRAIN_TIMEOUT_MS).unref();
+
+  await new Promise((resolve) => server.close(resolve));
+  try {
+    await shutdownTracing();
+  } catch (err) {
+    logger.error({ error: err.message }, 'failed to flush traces');
+  }
+  logger.info('shutdown complete');
+  process.exit(0);
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

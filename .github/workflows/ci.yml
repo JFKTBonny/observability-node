@@ -16,7 +16,7 @@ jobs:
         run: |
           docker run --rm \
             -v "$PWD/observability/prometheus:/etc/prometheus" \
-            --entrypoint promtool prom/prometheus:latest \
+            --entrypoint promtool prom/prometheus:v3.17.0 \
             check config /etc/prometheus/prometheus.yml
 
       - name: Validate Grafana dashboard JSON

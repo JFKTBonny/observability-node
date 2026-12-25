@@ -9,7 +9,7 @@
     "dev": "node --require ./src/tracing.js src/app.js | pino-pretty"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22.15.0"
   },
   "dependencies": {
     "@opentelemetry/api": "^1.10.0",
